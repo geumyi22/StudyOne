@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from pathlib import Path
+import shutil
 import re
 import subprocess
 import sys
@@ -91,7 +94,43 @@ def _installed_packages(text: str) -> dict[str, int]:
     return found
 
 
-def inspect_device(*, adb: str = "adb", serial: str | None = None) -> dict:
+def _check_package_path(output: str, app_id: str) -> int:
+    """Require one base APK in the expected package directory. Redact paths."""
+    paths = output.splitlines()
+    if not paths or len(paths) > 128 or len(paths) != len(set(paths)):
+        raise DevicePreflightError("APK_PATHS_MISSING_OR_DUPLICATED")
+    package_dir = None
+    base_count = 0
+    for line in paths:
+        match = re.fullmatch(
+            r"package:(/data/app/(?:~~[A-Za-z0-9_+=-]+/)?"
+            + re.escape(app_id) + r"-[A-Za-z0-9_+=-]+)/(base|split_[A-Za-z0-9_+.-]+)\.apk",
+            line,
+        )
+        if not match or (package_dir is not None and package_dir != match[1]):
+            raise DevicePreflightError("APK_PACKAGE_PATH_UNEXPECTED")
+        package_dir = match[1]
+        base_count += match[2] == "base"
+    if base_count != 1:
+        raise DevicePreflightError("APK_BASE_PATH_REQUIRED")
+    return len(paths)
+
+
+def _apksigner_available() -> bool:
+    """Look for SDK tooling locally. No batch files or binaries are invoked."""
+    if shutil.which("apksigner") or shutil.which("apksigner.bat"):
+        return True
+    sdk_roots = [Path(os.environ[k]) for k in ("ANDROID_SDK_ROOT", "ANDROID_HOME")
+                 if os.environ.get(k)]
+    if os.name == "nt":
+        sdk_roots.append(Path.home() / "AppData" / "Local" / "Android" / "Sdk")
+    names = ("apksigner.bat", "apksigner") if os.name == "nt" else ("apksigner",)
+    return any(file.is_file() for root in sdk_roots if root.is_absolute()
+               for name in names for file in (root / "build-tools").glob("*/" + name))
+
+
+def inspect_device(*, adb: str = "adb", serial: str | None = None,
+                   check_paths: bool = False) -> dict:
     """Inspect a device selected via adb, without reading app or user records."""
     selected = _select_serial(_adb(["devices", "-l"], adb), serial)
 
@@ -111,12 +150,20 @@ def inspect_device(*, adb: str = "adb", serial: str | None = None) -> dict:
     if release != EXPECTED_ANDROID_RELEASE or api != EXPECTED_ANDROID_API:
         raise DevicePreflightError("ANDROID_17_API_37_ENVIRONMENT_MISMATCH")
 
-    packages = _installed_packages(_adb([
+    inventory_command = [
         # Restrict the query to the owner's Android user 0. An unscoped query
         # may traverse a protected profile (e.g. user 150) and raise an error.
         "-s", selected, "shell", "pm", "list", "packages", "--user", "0",
         "--show-versioncode", OFFICIAL_APP_ID
-    ], adb))
+    ]
+    packages = _installed_packages(_adb(inventory_command, adb))
+    path_checks = {}
+    if check_paths:
+        for package in packages:
+            output = _adb(["-s", selected, "shell", "pm", "path", "--user", "0", package], adb)
+            path_checks[package] = _check_package_path(output, package)
+        if _installed_packages(_adb(inventory_command, adb)) != packages:
+            raise DevicePreflightError("PACKAGE_INVENTORY_CHANGED")
     official = packages.get(OFFICIAL_APP_ID)
     canary = packages.get(CANARY_APP_ID)
     status = (
@@ -137,6 +184,10 @@ def inspect_device(*, adb: str = "adb", serial: str | None = None) -> dict:
         "officialAppId": OFFICIAL_APP_ID,
         "officialInstalledVersionCode": official,
         "isolatedCanaryDetected": canary is not None,
+        "canaryInstalledVersionCode": canary,
+        "apkCountsByPackage": path_checks if check_paths else None,
+        "apkPathsIncluded": False,
+        "apksignerFound": _apksigner_available() if check_paths else None,
         "installedSignerVerified": False,
         "personalDataRead": False,
         "backupPerformed": False,
@@ -155,9 +206,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", default="adb", help="Path to official Android SDK adb executable")
     parser.add_argument("--serial", help="Explicitly select a device (never included in output)")
+    parser.add_argument("--check-paths", action="store_true",
+                        help="Check owner APK locations and SDK tool presence without exposing paths")
     args = parser.parse_args()
     try:
-        result = inspect_device(adb=args.adb, serial=args.serial)
+        result = inspect_device(adb=args.adb, serial=args.serial, check_paths=args.check_paths)
     except DevicePreflightError as exc:
         print(json.dumps({"status": "BLOCKED", "reason": str(exc)}), file=sys.stderr)
         return 2

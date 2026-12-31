@@ -217,6 +217,45 @@ Check(StudyOnlinePractice.CreateMissing(onlineKnown.Concat(onlineCreated)).Count
 string tempDir = Path.Combine(Path.GetTempPath(), "studyone-tests-" + Guid.NewGuid().ToString("N"));
 try
 {
+
+    // P5: only synthetic paths. Initializers must not turn invalid imports into valid empty stores.
+    foreach (string malformed in new[] { "{}", "{\"schema\":1,\"tasks\":[]}",
+        "{\"format\":\"studyone-backup\",\"tasks\":[]}", "{\"format\":\"studyone-backup\",\"schema\":1}",
+        "{\"format\":\"studyone-backup\",\"schema\":1,\"tasks\":[],\"Tasks\":[]}" })
+        ExpectInvalid(() => StudyData.ParseTasks(Encoding.UTF8.GetBytes(malformed)),
+            "Missing or ambiguous task envelope");
+    foreach (string malformed in new[] { "{}", "{\"schema\":1,\"items\":[]}",
+        "{\"format\":\"studyone-progress\",\"items\":[]}", "{\"format\":\"studyone-progress\",\"schema\":1}",
+        "{\"format\":\"studyone-progress\",\"schema\":1,\"items\":[],\"items\":[]}" })
+        ExpectInvalid(() => StudyData.ParseProgress(Encoding.UTF8.GetBytes(malformed)),
+            "Missing or ambiguous progress envelope");
+
+    string taskFile = Path.Combine(tempDir, "tasks.json");
+    byte[] damaged = Encoding.UTF8.GetBytes("malformed synthetic previous file");
+    StudyData.SaveAtomic(taskFile, damaged);
+    string oldTask = StudyData.SaveTasksWithRecovery(tasks, damaged, taskFile);
+    Check(File.ReadAllBytes(oldTask).SequenceEqual(damaged) &&
+          File.ReadAllBytes(taskFile).SequenceEqual(originalTask),
+          "Task repair retains exact pre-import bytes");
+    ExpectInvalid(() => StudyData.SaveTasksWithRecovery(new TaskBackup(), damaged, taskFile),
+        "Stale task review");
+    ExpectInvalid(() => StudyData.SaveTasksWithRecovery(new TaskBackup(), null, taskFile),
+        "A task file appeared after preview");
+    Check(File.ReadAllBytes(taskFile).SequenceEqual(originalTask), "Stale task imports preserve source");
+
+    // A legal envelope can exceed the per-store limit. Ordinary saves must stay capped.
+    byte[] padded = originalTask.Concat(Enumerable.Repeat((byte)' ', StudyData.MaximumBytes - originalTask.Length)).ToArray();
+    var largeSnapshot = new StudyPortableBundle.Snapshot(padded, originalProgress, detailBytes, wrongBytes);
+    string archive = Path.Combine(tempDir, "export.json");
+    StudyData.SaveBundle(archive, largeSnapshot);
+    Check(new FileInfo(archive).Length > StudyData.MaximumBytes &&
+          StudyPortableBundle.Parse(File.ReadAllText(archive)).Original.Same(largeSnapshot),
+          "Bundle larger than one store saves and restores all bytes");
+    ExpectInvalid(() => StudyData.SaveAtomic(taskFile, File.ReadAllBytes(archive)),
+        "Single-store save limit unchanged");
+    Check(File.ReadAllBytes(taskFile).SequenceEqual(originalTask), "Oversized write preserves destination");
+    Console.WriteLine("StudyOne Windows strict import, stale task recovery and large bundle export: PASS");
+
     string file = Path.Combine(tempDir, "progress.json");
     StudyData.SaveAtomic(file, originalProgress);
     Check(File.Exists(file), "First atomic save");
@@ -568,6 +607,19 @@ try
     Check(StudyPortableBundle.Pending(phase23).Count == 0,
           "Successful rollback clears incomplete journal");
 
+    // A write can appear successful but leave a mismatched byte stream. Verify before commit.
+    try
+    {
+        StudyPortableBundle.Apply(checkedBundle, now, phase23, i => {
+            if (i == 3) StudyData.SaveAtomic(Path.Combine(phase23, "tasks.json"),
+                StudyData.SerializeAndValidateTasks(new TaskBackup()));
+        });
+        throw new InvalidOperationException("Readback mismatch was ignored");
+    }
+    catch (IOException error) { Check(error.Message.Contains("복구했습니다"), "Validated rollback expected"); }
+    Check(StudyPortableBundle.Capture(phase23).Same(now) &&
+          StudyPortableBundle.Pending(phase23).Count == 0, "Readback mismatch restores exact source bytes");
+
     // Rehearse power-loss recovery: a trusted journal already exists from
     // a previous operation, and one target has been partially replaced.
     string crashFolder = Path.Combine(phase23, "Recovery",
@@ -589,6 +641,19 @@ try
     Check(StudyPortableBundle.Pending(phase23).Count == 1, "Crash journal detected");
     ExpectInvalid(() => StudyPortableBundle.Apply(incoming,
         StudyPortableBundle.Capture(phase23), phase23), "Incomplete transaction blocks new import");
+    var interrupted = StudyPortableBundle.Capture(phase23);
+    ExpectInvalid(() => StudyData.SaveTasksWithRecovery(new TaskBackup(), interrupted.Tasks,
+        Path.Combine(phase23, "tasks.json")), "Pending journal blocks individual task import");
+    ExpectInvalid(() => StudyData.SaveProgressWithRecovery(new ProgressBackup(), interrupted.Progress,
+        Path.Combine(phase23, "progress.json")), "Pending journal blocks individual progress import");
+    string manifestPath = Path.Combine(crashFolder, "manifest.json");
+    string validManifest = File.ReadAllText(manifestPath);
+    StudyData.SaveAtomic(manifestPath, Encoding.UTF8.GetBytes("{\"tasks\":null," + validManifest[1..]));
+    ExpectInvalid(() => StudyPortableBundle.Recover(crashFolder, phase23),
+        "Duplicate manifest keys block recovery");
+    Check(StudyPortableBundle.Capture(phase23).Same(interrupted) &&
+          StudyPortableBundle.Pending(phase23).Count == 1, "Rejected changes leave interrupted state untouched");
+    StudyData.SaveAtomic(manifestPath, Encoding.UTF8.GetBytes(validManifest));
     StudyPortableBundle.Recover(crashFolder, phase23);
     Check(StudyPortableBundle.Capture(phase23).Same(now),
           "Explicit interrupted journal recovery restores all 4 original stores");

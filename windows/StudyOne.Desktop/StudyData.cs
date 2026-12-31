@@ -91,11 +91,25 @@ public static class StudyData
         return File.ReadAllBytes(path);
     }
 
+    // Initializers allow new empty stores in memory. They must never turn a
+    // truncated, unrelated or ambiguous JSON document into an empty backup.
+    private static T ParseStore<T>(byte[] data, string collection) where T : class
+    {
+        using var document = JsonDocument.Parse(data);
+        var root = document.RootElement;
+        var fields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (root.ValueKind != JsonValueKind.Object ||
+            root.EnumerateObject().Any(field => !fields.Add(field.Name)) ||
+            !fields.Contains("format") || !fields.Contains("schema") || !fields.Contains(collection))
+            throw new InvalidDataException("백업에 필수 항목이 누락되었거나 같은 항목이 중복되었습니다.");
+        return root.Deserialize<T>(JsonOptions)
+            ?? throw new InvalidDataException("백업을 읽을 수 없습니다.");
+    }
+
     public static TaskBackup ParseTasks(byte[] data)
     {
         if (data.Length > MaximumBytes) throw new InvalidDataException("일정 백업 파일이 너무 큽니다.");
-        TaskBackup value = JsonSerializer.Deserialize<TaskBackup>(data, JsonOptions)
-                           ?? throw new InvalidDataException("일정 백업을 읽을 수 없습니다.");
+        TaskBackup value = ParseStore<TaskBackup>(data, "tasks");
         if (value.Format != "studyone-backup" || value.Schema != 1 ||
             value.Grade is < 1 or > 6 || string.IsNullOrEmpty(value.ClassName) ||
             value.ClassName.Length > 3 || !value.ClassName.All(ch => ch >= '0' && ch <= '9') ||
@@ -119,8 +133,7 @@ public static class StudyData
     public static ProgressBackup ParseProgress(byte[] data)
     {
         if (data.Length > MaximumBytes) throw new InvalidDataException("진도 백업 파일이 너무 큽니다.");
-        ProgressBackup value = JsonSerializer.Deserialize<ProgressBackup>(data, JsonOptions)
-                               ?? throw new InvalidDataException("진도 백업을 읽을 수 없습니다.");
+        ProgressBackup value = ParseStore<ProgressBackup>(data, "items");
         if (value.Format != "studyone-progress" || value.Schema != 1 ||
             value.Items is null || value.Items.Count > 2000)
             throw new InvalidDataException("지원되지 않는 StudyOne 진도 백업입니다.");
@@ -146,27 +159,46 @@ public static class StudyData
         SaveAtomic(ProgressPath, SerializeAndValidateProgress(backup));
 
     /// <summary>
-    /// Explicit destructive progress import or consented append with a preserved
+    /// Explicit destructive import or consented append with a preserved
     /// original. The full JSON is checked before any write, disk bytes are compared
     /// with the approved preview, and the recovery copy is written first.
     /// </summary>
     public static string SaveProgressWithRecovery(
-        ProgressBackup proposed, byte[]? approvedOriginal, string? destination = null)
-    {
-        string path = destination ?? ProgressPath;
-        byte[] next = SerializeAndValidateProgress(proposed);
-        byte[]? current = File.Exists(path) ? ReadLimited(path) : null;
-        if (approvedOriginal is null ? current is not null :
-            current is null || !current.SequenceEqual(approvedOriginal))
-            throw new InvalidDataException("확인 중 진도 원본이 변경됐습니다. 다시 검토하세요.");
+        ProgressBackup proposed, byte[]? approvedOriginal, string? destination = null) =>
+        ReplaceWithRecovery(destination ?? ProgressPath, "progress",
+            SerializeAndValidateProgress(proposed), approvedOriginal,
+            SerializeAndValidateProgress(new ProgressBackup()));
 
-        // Retain even invalid old bytes during an explicitly approved recovery import.
-        // Missing originals are represented as a valid empty schema-1 progress backup.
-        byte[] old = current ?? SerializeAndValidateProgress(new ProgressBackup());
-        string folder = Path.Combine(Path.GetDirectoryName(path)!, "Recovery");
-        string backup = Path.Combine(folder,
-            "StudyOne-progress-before-replace-" + Guid.NewGuid().ToString("N") + ".json");
+    public static string SaveTasksWithRecovery(
+        TaskBackup proposed, byte[]? approvedOriginal, string? destination = null) =>
+        ReplaceWithRecovery(destination ?? TasksPath, "tasks",
+            SerializeAndValidateTasks(proposed), approvedOriginal,
+            SerializeAndValidateTasks(new TaskBackup()));
+
+    private static string ReplaceWithRecovery(string path, string kind, byte[] next,
+        byte[]? approvedOriginal, byte[] empty)
+    {
+        path = Path.GetFullPath(path);
+        string directory = Path.GetDirectoryName(path)!;
+        void CheckOriginal()
+        {
+            if (StudyPortableBundle.Pending(directory).Count != 0)
+                throw new InvalidDataException("중단된 4종 가져오기를 먼저 복구하세요.");
+            byte[]? current = File.Exists(path) ? ReadLimited(path) : null;
+            if (approvedOriginal is null ? current is not null :
+                current is null || !current.SequenceEqual(approvedOriginal))
+                throw new InvalidDataException("확인 중 원본이 변경됐습니다. 다시 검토하세요.");
+        }
+
+        CheckOriginal();
+        // A consented repair may replace malformed bytes. Retain them verbatim.
+        string backup = Path.Combine(directory, "Recovery",
+            $"StudyOne-{kind}-before-replace-" + Guid.NewGuid().ToString("N") + ".json");
+        byte[] old = approvedOriginal ?? empty;
         SaveAtomic(backup, old);
+        if (!ReadLimited(backup).SequenceEqual(old))
+            throw new IOException("기존 원본의 복구 사본을 검증하지 못했습니다.");
+        CheckOriginal();
         SaveAtomic(path, next);
         return backup;
     }
@@ -185,14 +217,26 @@ public static class StudyData
         return bytes;
     }
 
-    public static void SaveAtomic(string path, byte[] data)
+    public static void SaveAtomic(string path, byte[] data) =>
+        WriteAtomic(path, data, MaximumBytes);
+
+    // Limit the larger write allowance to valid, freshly encoded bundles.
+    public static void SaveBundle(string path, StudyPortableBundle.Snapshot snapshot) =>
+        WriteAtomic(path, System.Text.Encoding.UTF8.GetBytes(StudyPortableBundle.Encode(snapshot)),
+            StudyPortableBundle.Limit);
+
+    private static void WriteAtomic(string path, byte[] data, int limit)
     {
-        if (data.Length > MaximumBytes) throw new InvalidDataException("백업 크기 제한을 초과했습니다.");
+        if (data.Length > limit) throw new InvalidDataException("백업 크기 제한을 초과했습니다.");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllBytes(temporary, data);
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(data);
+                output.Flush(flushToDisk: true);
+            }
             File.Move(temporary, path, overwrite: true);
         }
         finally

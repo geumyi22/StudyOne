@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import unittest
+from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -36,6 +37,43 @@ def project_field(key):
     return hits[0].rstrip()
 
 
+def desktop_version(project):
+    # Legacy desktop previews did not declare a version. Do not accept
+    # duplicate/conditional overrides or a version hidden in a comment.
+    root = ET.fromstring(project)
+    matches = [node for node in root.iter() if node.tag.split("}")[-1] == "Version"]
+    if not matches:
+        return None
+    groups = [node for node in root if node.tag.split("}")[-1] == "PropertyGroup"]
+    if (len(matches) != 1 or matches[0].get("Condition") is not None
+            or not any(matches[0] in g and g.get("Condition") is None for g in groups)):
+        raise AssertionError("Desktop version must have a single unconditional definition")
+    value = (matches[0].text or "").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?", value):
+        raise AssertionError("Desktop version must be a literal version")
+    return value
+
+
+def check_candidate(android, ios, desktop, ios_project):
+    version = desktop_version(desktop)
+    names = (android["versionName"], ios["versionName"], version or "")
+    if not any(name.startswith("4.") for name in names):
+        return
+    expected = {"4.0.0-beta.1": ("beta", 40001), "4.0.0": ("stable", 40002)}
+    if len(set(names)) != 1 or names[0] not in expected:
+        raise AssertionError("All three platform versions must match the single beta or Stable")
+    channel, code = expected[names[0]]
+    for document in (android, ios):
+        if (document["channel"] != channel or type(document["versionCode"]) is not int
+                or document["versionCode"] != code):
+            raise AssertionError("Candidate version code/channel mismatch")
+    if channel == "stable":
+        if ios.get("signed") is not True:
+            raise AssertionError("Stable requires explicit signed iOS metadata")
+        if re.search(r"""(?im)^\s*CODE_SIGNING_ALLOWED\s*:\s*['"]?(?:NO|FALSE|0)\b""", ios_project):
+            raise AssertionError("Cannot label unsigned-only iOS output a signed Stable candidate")
+
+
 class V4ReleaseContract(unittest.TestCase):
     def test_android_version_and_single_installed_app(self):
         root = metadata("version.json")
@@ -58,28 +96,39 @@ class V4ReleaseContract(unittest.TestCase):
         self.assertIn(ios["channel"], ("canary", "beta", "stable"))
 
     def test_v4_candidate_is_atomic_and_only_one_beta(self):
-        android = metadata("version.json")
-        ios = metadata("ios/version.json")
-        v4 = any(x["versionName"].startswith("4.") for x in (android, ios))
-        if not v4:
-            # Old canary builds are allowed while source functionality is developed.
-            return
-        self.assertEqual(android["versionName"], ios["versionName"],
-                         "Release candidate versions must match across mobile")
-        self.assertEqual(android["versionCode"], ios["versionCode"])
-        self.assertEqual(android["versionName"] in ("4.0.0-beta.1", "4.0.0"), True,
-                         "Only one v4 beta is permitted before v4 Stable")
-        expected = ("beta", 40001) if android["versionName"] == "4.0.0-beta.1" else ("stable", 40002)
-        for document in (android, ios):
-            self.assertEqual(document["channel"], expected[0])
-            self.assertEqual(document["versionCode"], expected[1])
-        desktop = read("windows/StudyOne.Desktop/StudyOne.Desktop.csproj")
-        self.assertIn("<Version>" + android["versionName"] + "</Version>", desktop,
-                      "All three platform version labels must be intentionally aligned")
-        if android["channel"] == "stable":
-            # Unsigned iOS previews are NOT a signed, installable Stable release.
-            self.assertNotIn("CODE_SIGNING_ALLOWED: NO", read("ios/project.yml"),
-                             "Cannot label unsigned-only iOS output a signed Stable candidate")
+        check_candidate(metadata("version.json"), metadata("ios/version.json"),
+                        read("windows/StudyOne.Desktop/StudyOne.Desktop.csproj"),
+                        read("ios/project.yml"))
+
+    def test_windows_only_and_ambiguous_versions_rejected(self):
+        old = {"versionName": "3.1.0-canary.7"}
+        entry = "<Version>4.0.0-beta.1</Version>"
+        for markup in (entry, entry + entry, '<Version Condition="x">4.0.0</Version>'):
+            with self.subTest(markup=markup), self.assertRaises(AssertionError):
+                check_candidate(old, old, f"<Project><PropertyGroup>{markup}</PropertyGroup></Project>", "")
+
+    def test_stable_requires_explicit_signed_ios(self):
+        stable = {"versionName": "4.0.0", "versionCode": 40002, "channel": "stable"}
+        desktop = "<Project><PropertyGroup><Version>4.0.0</Version></PropertyGroup></Project>"
+        for flag in (False, None, "true", 1):
+            with self.subTest(signed=flag), self.assertRaises(AssertionError):
+                check_candidate(stable, dict(stable, signed=flag), desktop, "")
+        ios = dict(stable, signed=True)
+        for setting in ("NO", "'no'", '"false"', "0"):
+            with self.subTest(setting=setting), self.assertRaises(AssertionError):
+                check_candidate(stable, ios, desktop, f"  CODE_SIGNING_ALLOWED: {setting}")
+        check_candidate(stable, ios, desktop, "CODE_SIGNING_ALLOWED: YES")
+
+    def test_only_one_matching_beta(self):
+        beta = {"versionName": "4.0.0-beta.1", "versionCode": 40001, "channel": "beta"}
+        desktop = "<Project><PropertyGroup><Version>4.0.0-beta.1</Version></PropertyGroup></Project>"
+        check_candidate(beta, beta, desktop, "CODE_SIGNING_ALLOWED: NO")
+        for other in (dict(beta, versionCode=40002), dict(beta, channel="stable"),
+                      dict(beta, versionName="4.0.0-beta.2")):
+            with self.subTest(ios=other), self.assertRaises(AssertionError):
+                check_candidate(beta, other, desktop, "")
+        with self.assertRaises(AssertionError):
+            check_candidate(beta, beta, "<Project><!-- <Version>4.0.0-beta.1</Version> --></Project>", "")
 
     def test_release_policy_remains_explicitly_nonpublishing(self):
         policy = read("docs/RELEASE-4.0.0-ACCEPTANCE.md")

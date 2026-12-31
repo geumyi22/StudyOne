@@ -60,6 +60,33 @@ public final class StudyFourStoreRollbackSmoke {
             check(error.getCause() != null && error.getCause().getSuppressed().length > 0,
                     "rollback failure should be retained as a suppressed cause");
         }
+        // A store may retain and rethrow its original failure on later calls.
+        // Diagnostic collection must not interrupt rollback or verification.
+        Exception sameFailure = new Exception("persistent storage failure");
+        Exception differentFailure = new Exception("another store failed");
+        StringBuilder attempts = new StringBuilder();
+        for (int i = 0; i < 4; i++) {
+            final int index = i;
+            forward[i] = () -> { if (index == 3) throw sameFailure; };
+            rollback[i] = () -> {
+                attempts.append(index);
+                if (index == 3) throw sameFailure;
+                if (index == 2) throw differentFailure;
+            };
+        }
+        try {
+            StudyFourStoreRollback.apply(forward, rollback, () -> {
+                attempts.append('V');
+                throw sameFailure;
+            });
+            throw new AssertionError("Repeated failure was hidden");
+        } catch (IllegalStateException error) {
+            check("3210V".contentEquals(attempts), "attempt every restore in reverse, then verify");
+            check(error.getCause() == sameFailure && error.getMessage().contains("원본 복구 파일"),
+                    "retain the original cause and require manual recovery");
+            check(Arrays.equals(sameFailure.getSuppressed(), new Throwable[]{differentFailure}),
+                    "retain other recovery errors without self-suppression");
+        }
         System.out.println("StudyOne 4-store fault injection and rollback coordinator: PASS");
     }
 }

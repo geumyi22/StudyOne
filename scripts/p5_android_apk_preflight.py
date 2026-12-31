@@ -114,6 +114,16 @@ def inspect_apk(apk: Path, *, installed_version_code: int | None = None,
 
     signer = _signer_digest(_output(
         [apksigner, "verify", "--verbose", "--print-certs", str(apk)]))
+    # Do not combine a checksum with metadata from a file replaced while the
+    # external SDK tools were running. This is a preflight, not an install.
+    try:
+        if apk.is_symlink() or not apk.is_file() or apk.stat().st_size != size:
+            raise PreflightError("APK_CHANGED_DURING_INSPECTION")
+        with apk.open("rb") as reader:
+            if hashlib.file_digest(reader, "sha256").hexdigest() != digest:
+                raise PreflightError("APK_CHANGED_DURING_INSPECTION")
+    except OSError as exc:
+        raise PreflightError("APK_CHANGED_DURING_INSPECTION") from exc
     return {
         "status": "CANDIDATE_METADATA_VERIFIED_ONLY",
         "apkSha256": digest,

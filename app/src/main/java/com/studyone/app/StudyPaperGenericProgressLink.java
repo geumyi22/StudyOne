@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Fail-closed mapping of an arbitrary user-defined paper template to stable,
@@ -16,6 +17,46 @@ import java.util.Set;
  */
 public final class StudyPaperGenericProgressLink {
     private StudyPaperGenericProgressLink() {}
+
+    /** A failed refresh must not silently turn the previous counts into manual input. */
+    public static final class AutofillReview {
+        private boolean pending;
+        private String input;
+        private String progress;
+
+        public void beginVerification() {
+            pending = true;
+            input = null;
+            progress = null;
+        }
+
+        public void verified(String inputStamp, String rawProgress) {
+            if (inputStamp == null || rawProgress == null)
+                throw new IllegalArgumentException("진도 원본을 확인할 수 없습니다.");
+            input = inputStamp;
+            progress = rawProgress;
+            pending = false;
+        }
+
+        public void useManual() {
+            input = null;
+            progress = null;
+            pending = false;
+        }
+
+        /** Manual entry does not need access to the device's progress records. */
+        public String checkedProgress(String currentInput, Supplier<String> readProgress) {
+            if (pending)
+                throw new IllegalStateException("회차 검증을 마치지 못했습니다. 다시 불러오거나 수동 입력으로 전환하세요.");
+            if (progress == null) return null;
+            if (!input.equals(currentInput))
+                throw new IllegalStateException("자동 채움 이후 입력이 변경됐습니다. 다시 불러오거나 수동 입력으로 전환하세요.");
+            if (!progress.equals(readProgress.get()))
+                throw new IllegalStateException("개별 진도 원본이 변경됐습니다. 다시 불러오거나 수동 입력으로 전환하세요.");
+            return progress;
+        }
+    }
+
     public static final class Snapshot {
         public final List<StudyPaperSchedule.Lane> lanes;
         public final int completed;

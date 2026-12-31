@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import secrets
 import time
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import sqlite3
@@ -99,7 +100,7 @@ class AuthenticationLifecycleTests(unittest.TestCase):
 
     def test_legacy_registry_auto_migration_preserves_device_access(self):
         legacy = self.root / "legacy.sqlite3"
-        with sqlite3.connect(legacy) as db:
+        with closing(sqlite3.connect(legacy)) as db, db:
             db.execute("CREATE TABLE accounts(id TEXT PRIMARY KEY, label TEXT NOT NULL,"
                        " created_at INTEGER NOT NULL, disabled INTEGER NOT NULL DEFAULT 0)")
             db.execute("CREATE TABLE devices(id TEXT PRIMARY KEY, account_id TEXT NOT NULL,"
@@ -112,7 +113,7 @@ class AuthenticationLifecycleTests(unittest.TestCase):
         # Create actual pre-migration rows WITHOUT an audience column.
         a, device_id, old_token = str(uuid4()), str(uuid4()), secrets.token_urlsafe(48)
         now = int(time.time())
-        with sqlite3.connect(legacy) as db:
+        with closing(sqlite3.connect(legacy)) as db, db:
             db.execute("INSERT INTO accounts(id,label,created_at,disabled) VALUES(?,?,?,0)",
                        (a, "original-account", now))
             db.execute("""INSERT INTO devices(

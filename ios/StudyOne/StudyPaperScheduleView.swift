@@ -133,7 +133,6 @@ struct StudyPaperScheduleView: View {
 
     private func calculate() {
         do {
-            var items = [StudyPaperSchedule.Paper]()
             if genericMode {
                 guard !genericSubject.isEmpty,
                       genericSubject == genericSubject.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -141,26 +140,13 @@ struct StudyPaperScheduleView: View {
                     throw StudyError.message("과목은 공백 없이 1~60자로 입력하세요.")
                 }
             }
-            for index in names.indices {
-                let parts = counts[index].trimmingCharacters(in: .whitespacesAndNewlines)
-                    .split(separator: "/", omittingEmptySubsequences: false)
-                guard parts.count == 2,
-                      let total = Int(parts[0].trimmingCharacters(in: .whitespaces)),
-                      let done = Int(parts[1].trimmingCharacters(in: .whitespaces)) else {
-                    throw StudyError.message("\(names[index])은 '총/완료' 형식으로 입력하세요. 예: 3/1")
-                }
-                items.append(StudyPaperSchedule.Paper(title: names[index],
-                                                       total: total, completed: done))
-            }
+            let requestedLanes = try StudyPaperSchedule.editorLanes(
+                generic: genericMode ? customLanes() : nil, names: names, counts: counts)
             let exclusions = skipDates.trimmingCharacters(in: .whitespacesAndNewlines)
             let skipped = exclusions.isEmpty ? [] : exclusions
                 .split(separator: ",", omittingEmptySubsequences: false)
                 .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             let verifiedTasks = try tasks.checkedTasksForSync()
-            let requestedLanes = try genericMode ? customLanes() : [
-                StudyPaperSchedule.Lane(name: "2단원", papers: Array(items.prefix(3))),
-                StudyPaperSchedule.Lane(name: "3단원", papers: Array(items.suffix(3)))
-            ]
             let calculated = try StudyPaperSchedule.preview(
                 start: startDate.trimmingCharacters(in: .whitespacesAndNewlines),
                 end: endDate.trimmingCharacters(in: .whitespacesAndNewlines),

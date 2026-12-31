@@ -21,6 +21,21 @@ from uuid import UUID
 FORMAT = 1
 MAX_DATABASES = 500
 
+# A zero-byte file and an unrelated, structurally sound SQLite DB both pass
+# integrity_check. Require the tables used by Registry and SyncStore, allowing
+# later additions and legacy registries before the device audience migration.
+REGISTRY_SCHEMA = {
+    "accounts": {"id", "label", "created_at", "disabled"},
+    "devices": {"id", "account_id", "label", "digest", "scope", "issued_at",
+                "expires_at", "revoked"},
+    "audit": {"id", "timestamp", "account_id", "device_id", "action", "detail"},
+}
+ACCOUNT_SCHEMA = {
+    "records": {"kind", "id", "payload", "revision", "deleted", "updated_at"},
+    "change_log": {"seq", "kind", "id", "payload", "revision", "deleted", "updated_at"},
+    "requests": {"request_id", "body_hash", "response"},
+}
+
 
 def _uuid(value):
     try:
@@ -37,7 +52,7 @@ def _digest(path: Path):
     return digest.hexdigest()
 
 
-def _integrity(path: Path):
+def _integrity(path: Path, required_schema):
     if not path.is_file() or path.is_symlink():
         raise ValueError("Database file missing or unsafe symlink")
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=8)
@@ -45,14 +60,25 @@ def _integrity(path: Path):
         verdict = connection.execute("PRAGMA integrity_check").fetchone()
         if verdict is None or verdict[0] != "ok":
             raise ValueError("SQLite integrity check failed")
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        for table, required in required_schema.items():
+            if table not in tables:
+                raise ValueError("Missing table in StudyOne database schema")
+            columns = {row[0] for row in connection.execute(
+                "SELECT name FROM pragma_table_info(?)", (table,)
+            )}
+            if not required.issubset(columns):
+                raise ValueError("Missing column in StudyOne database schema")
     finally:
         connection.close()
 
 
-def _db_copy(source: Path, target: Path):
+def _db_copy(source: Path, target: Path, required_schema):
     if not source.is_file() or source.is_symlink():
         raise ValueError("Invalid source database path")
-    _integrity(source)
+    _integrity(source, required_schema)
     src = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True, timeout=8)
     dst = sqlite3.connect(str(target), timeout=8)
     try:
@@ -62,7 +88,8 @@ def _db_copy(source: Path, target: Path):
         dst.close()
         src.close()
     os.chmod(target, 0o600)
-    _integrity(target)
+    # verify_backup will validate the snapshot from an isolated copy before
+    # publication. Opening this WAL-mode file here could leave extra sidecars.
 
 
 def _account_ids(registry: Path):
@@ -93,7 +120,7 @@ def create_backup(registry_path, root_path, destination, *, stopped=False):
     # inside the data root, which might otherwise be confusing on recovery.
     if final == root or root in final.parents or final == registry:
         raise ValueError("Cannot place backups inside live application data")
-    _integrity(registry)
+    _integrity(registry, REGISTRY_SCHEMA)
     accounts = _account_ids(registry)
     entries = {"registry.sqlite3": registry}
     for account in accounts:
@@ -113,7 +140,8 @@ def create_backup(registry_path, root_path, destination, *, stopped=False):
         }
         for relative, source in entries.items():
             target = stage / relative
-            _db_copy(source, target)
+            schema = REGISTRY_SCHEMA if relative == "registry.sqlite3" else ACCOUNT_SCHEMA
+            _db_copy(source, target, schema)
             manifest["files"][relative] = {
                 "sha256": _digest(target),
                 "bytes": target.stat().st_size
@@ -162,20 +190,22 @@ def verify_backup(folder):
                 candidate.stat().st_size != metadata["bytes"] or
                 _digest(candidate) != metadata["sha256"]):
             raise ValueError("Backup checksum mismatch")
-        _integrity(candidate)
-    registry_ids = _account_ids(source / "registry.sqlite3")
-    listed = {"accounts/" + item + ".sqlite3" for item in registry_ids}
-    if listed != set(files) - {"registry.sqlite3"}:
-        raise ValueError("Account inventory mismatch")
-    # Isolated restoration rehearsal: copy bytes to a temporary directory,
-    # reopen all databases, then dispose of the rehearsal. Never touch live DBs.
+    # Inspect only the actual, independently copied files. This also prevents
+    # SQLite from consulting or creating extra WAL/SHM files in the backup.
     with tempfile.TemporaryDirectory(prefix="studyone-restore-rehearsal-") as work:
         temp_root = Path(work)
-        for relative in files:
+        for relative, metadata in files.items():
             staged = temp_root / relative
             staged.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(source / relative, staged)
-            _integrity(staged)
+            if staged.stat().st_size != metadata["bytes"] or _digest(staged) != metadata["sha256"]:
+                raise ValueError("Restore rehearsal checksum mismatch")
+            schema = REGISTRY_SCHEMA if relative == "registry.sqlite3" else ACCOUNT_SCHEMA
+            _integrity(staged, schema)
+        registry_ids = _account_ids(temp_root / "registry.sqlite3")
+        listed = {"accounts/" + item + ".sqlite3" for item in registry_ids}
+        if listed != set(files) - {"registry.sqlite3"}:
+            raise ValueError("Account inventory mismatch")
     return {"databases": len(files), "integrity": "PASS",
             "restoreRehearsal": "PASS", "encrypted": False}
 

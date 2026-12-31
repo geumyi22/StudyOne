@@ -13,6 +13,28 @@ enum StudyPaperSchedule {
         let name: String
         let papers: [Paper]
     }
+
+    /// Only parse inputs belonging to the visible editor. An unfinished Korean
+    /// draft remains editable when switching back from the generic form.
+    static func editorLanes(generic: [Lane]?, names: [String], counts: [String]) throws -> [Lane] {
+        if let generic { return generic }
+        guard names.count == 6, counts.count == names.count else {
+            throw StudyError.message("국어 시험지 6종의 회차를 모두 입력하세요.")
+        }
+        let items = try names.indices.map { index -> Paper in
+            let parts = counts[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let total = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let done = Int(parts[1].trimmingCharacters(in: .whitespaces)) else {
+                throw StudyError.message("\(names[index])은 '총/완료' 형식으로 입력하세요. 예: 3/1")
+            }
+            return Paper(title: names[index], total: total, completed: done)
+        }
+        return [Lane(name: "2단원", papers: Array(items.prefix(3))),
+                Lane(name: "3단원", papers: Array(items.suffix(3)))]
+    }
+
     struct Slot {
         let lane: String
         let title: String
@@ -243,9 +265,20 @@ enum StudyPaperSchedule {
                 Paper(title: "3-1 소단원 평가", total: 3, completed: 0),
                 Paper(title: "3-2 소단원 평가", total: 3, completed: 0),
                 Paper(title: "3단원 대단원 평가", total: 3, completed: 0)])
+            let names = (left.papers + right.papers).map(\.title)
+            var counts = Array(repeating: "3/0", count: 6)
+            counts[0] = ""
+            let custom = try editorLanes(generic: [right], names: names, counts: counts)
+            guard custom.count == 1, custom[0].name == right.name else { return false }
+            do {
+                _ = try editorLanes(generic: nil, names: names, counts: counts)
+                return false
+            } catch { /* Returning to the Korean form must validate its draft. */ }
+            counts[0] = "3/0"
+            let korean = try editorLanes(generic: nil, names: names, counts: counts)
             let full = try preview(start: "2026-10-25", end: "2026-11-02",
                                    dailyLimit: 2, skipDates: [],
-                                   firstReview: "학습지", lanes: [left, right])
+                                   firstReview: "학습지", lanes: korean)
             guard full.days.count == 9, full.remainingPapers == 18,
                   full.days[0].papers.count == 2,
                   full.days[0].papers[0].title == "2-1 소단원 평가 ①",

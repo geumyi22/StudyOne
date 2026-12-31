@@ -146,13 +146,14 @@ public final class StudyPaperGenericDialog {
         Button addRow=new Button(a);addRow.setText("+ 시험지 종류 추가");
         addRow.setOnClickListener(v->{try{appendRow(a,list,rows);}catch(Exception e){showError(a,e);}});
         form.addView(addRow);
-        final String[] verifiedProgress={null};
-        final String[] verifiedInput={null};
+        final var review=new StudyPaperGenericProgressLink.AutofillReview();
         Button autoFill=new Button(a);
         autoFill.setText("기기에서 검증된 개별 회차만 불러오기");
         autoFill.setOnClickListener(v->{
+            review.beginVerification();
             try {
                 String before=progress.rawProgressForSync();
+                if(before==null) throw new IllegalStateException("기기에 저장된 개별 진도 기록이 없습니다.");
                 List<StudyPaperSchedule.Lane> template=lanes(rows);
                 StudyPaperGenericProgressLink.Snapshot linked=StudyPaperGenericProgressLink.checked(
                     progress.list(),value(subject),value(material),template);
@@ -167,17 +168,19 @@ public final class StudyPaperGenericDialog {
                     if(paper==null) throw new IllegalStateException("회차를 정확하게 연결할 수 없습니다.");
                     row.rounds.setText(paper.total+"/"+paper.completed);
                 }
-                verifiedProgress[0]=before;
-                verifiedInput[0]=stamp(subject,material,start,end,daily,excluded,source,rows);
+                review.verified(stamp(subject,material,start,end,daily,excluded,source,rows),before);
                 new AlertDialog.Builder(a).setMessage("개별 진도 UUID 및 회차 "+linked.completed+
                     "개를 확인했습니다. 집계 진도는 추정하지 않았습니다.").setPositiveButton("확인",null).show();
-            }catch(Exception e){verifiedProgress[0]=null;verifiedInput[0]=null;showError(a,e);}
+            }catch(Exception e){
+                String reason=e.getMessage()==null?"회차 정보를 확인할 수 없습니다.":e.getMessage();
+                showError(a,new IllegalStateException(reason+"\n다시 불러오거나 수동 입력으로 전환한 뒤 완료 횟수를 확인하세요."));
+            }
         });
         form.addView(autoFill);
         Button manual=new Button(a);
         manual.setText("수동 입력으로 전환 · 자동 검증 해제");
         manual.setOnClickListener(v->{
-            verifiedProgress[0]=null;verifiedInput[0]=null;
+            review.useManual();
             new AlertDialog.Builder(a).setMessage("자동으로 채운 횟수가 남아 있을 수 있습니다. 각 회차의 완료 횟수를 직접 확인한 뒤 미리보기를 만드세요.")
                 .setPositiveButton("확인",null).show();
         });
@@ -189,10 +192,8 @@ public final class StudyPaperGenericDialog {
         editor.setOnShowListener(ignored->editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             try {
                 String s=value(subject);
-                if(verifiedProgress[0]!=null &&
-                    !java.util.Objects.equals(verifiedInput[0],
-                        stamp(subject,material,start,end,daily,excluded,source,rows)))
-                    throw new IllegalStateException("자동 채움 이후 입력이 변경됐습니다. 다시 불러오거나 수동 입력으로 전환하세요.");
+                String inputStamp=stamp(subject,material,start,end,daily,excluded,source,rows);
+                String progressStamp=review.checkedProgress(inputStamp,progress::rawProgressForSync);
                 List<StudyPaperSchedule.Lane> planLanes=lanes(rows);
                 Set<LocalDate> skip=new LinkedHashSet<>();
                 if(!value(excluded).trim().isEmpty()) {
@@ -207,8 +208,6 @@ public final class StudyPaperGenericDialog {
                     reviews[source.getSelectedItemPosition()],planLanes);
                 storage.checkedTasksForSync();
                 String original=storage.rawTasksForSync();
-                String inputStamp=stamp(subject,material,start,end,daily,excluded,source,rows);
-                String progressStamp=verifiedProgress[0];
                 String content=result.clipboardText();
                 TextView output=text(a,content);output.setTextIsSelectable(true);
                 ScrollView shown=new ScrollView(a);
@@ -227,8 +226,9 @@ public final class StudyPaperGenericDialog {
                                 try{
                                     if(!inputStamp.equals(stamp(subject,material,start,end,daily,excluded,source,rows)))
                                         throw new IllegalStateException("미리보기 이후 입력이 수정됐습니다. 다시 계산하세요.");
-                                    if(progressStamp!=null && !progressStamp.equals(progress.rawProgressForSync()))
-                                        throw new IllegalStateException("개별 진도 원본이 변경됐습니다. 다시 계산하세요.");
+                                    if(!java.util.Objects.equals(progressStamp,
+                                            review.checkedProgress(inputStamp,progress::rawProgressForSync)))
+                                        throw new IllegalStateException("미리보기 이후 회차 확인 방식이 바뀌었습니다. 다시 계산하세요.");
                                     String backup=storage.appendReviewedPaperSchedule(original,result,s,a);
                                     new AlertDialog.Builder(a).setTitle("저장 완료")
                                         .setMessage(result.remainingPapers+"개 신규 숙제를 추가했습니다. 복구본: "+backup)

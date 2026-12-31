@@ -82,12 +82,36 @@ class AndroidV4P5PreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(PreflightError, "APK_CHECKSUM"):
             self.inspect(expected_sha256="0" * 64)
 
-    def test_corrupt_archive_and_symlink_rejected_before_sdk_commands(self):
+    def test_changed_file_rejected_even_if_size_is_identical(self):
+        def changed(command):
+            if command[0] == "aapt2":
+                return self.badging
+            data = self.apk.read_bytes()
+            self.apk.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            return self.signature
+
+        with patch("scripts.p5_android_apk_preflight._output", side_effect=changed):
+            with self.assertRaisesRegex(PreflightError, "APK_CHANGED_DURING_INSPECTION"):
+                inspect_apk(self.apk)
+
+    def test_corrupt_archive_rejected_before_sdk_commands(self):
         self.apk.write_bytes(b"not a zip")
         with self.assertRaisesRegex(PreflightError, "APK_ARCHIVE"):
             self.inspect()
+
+    def test_link_check_rejects_even_readable_target(self):
+        with patch.object(Path, "is_symlink", return_value=True):
+            with self.assertRaisesRegex(PreflightError, "SYMLINK"):
+                self.inspect()
+
+    def test_real_symlink_rejected_before_sdk_commands(self):
         self.apk.unlink()
-        self.apk.symlink_to("outside.apk")
+        try:
+            self.apk.symlink_to("outside.apk")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("This Windows account cannot create symbolic links")
+            raise
         with self.assertRaisesRegex(PreflightError, "SYMLINK"):
             self.inspect()
 
