@@ -20,6 +20,7 @@ import sys
 
 OFFICIAL_APP_ID = "com.studyone.app"
 CANARY_APP_ID = "com.studyone.app.canary7"
+P5_APP_ID = "com.studyone.app.p5qa"
 EXPECTED_ANDROID_RELEASE = "17"
 EXPECTED_ANDROID_API = "37"
 SERIAL_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:\-]*\Z")
@@ -88,7 +89,7 @@ def _installed_packages(text: str) -> dict[str, int]:
         if match is None:
             raise DevicePreflightError("PACKAGE_VERSION_METADATA_UNREADABLE")
         package, version = match.group(1), int(match.group(2))
-        if package not in (OFFICIAL_APP_ID, CANARY_APP_ID) or package in found or version <= 0:
+        if package not in (OFFICIAL_APP_ID, CANARY_APP_ID, P5_APP_ID) or package in found or version <= 0:
             raise DevicePreflightError("PACKAGE_VERSION_METADATA_UNEXPECTED")
         found[package] = version
     return found
@@ -166,11 +167,17 @@ def inspect_device(*, adb: str = "adb", serial: str | None = None,
             raise DevicePreflightError("PACKAGE_INVENTORY_CHANGED")
     official = packages.get(OFFICIAL_APP_ID)
     canary = packages.get(CANARY_APP_ID)
+    qa = packages.get(P5_APP_ID)
     status = (
         "PRODUCTION_AND_CANARY_PRESENT" if official is not None and canary is not None
         else "PRODUCTION_PRESENT" if official is not None
-        else "CANARY_ONLY" if canary is not None else "NO_STUDYONE_PACKAGE_FOUND"
+        else "CANARY_ONLY" if canary is not None else "P5_QA_ONLY" if qa is not None
+        else "NO_STUDYONE_PACKAGE_FOUND"
     )
+    if qa is not None and len(packages) > 1:
+        status = ("PRODUCTION_CANARY_AND_P5_QA_PRESENT" if len(packages) == 3
+                  else "PRODUCTION_AND_P5_QA_PRESENT" if official is not None
+                  else "CANARY_AND_P5_QA_PRESENT")
     return {
         "status": "READ_ONLY_DEVICE_METADATA_INSPECTED",
         "manufacturer": manufacturer,
@@ -185,6 +192,7 @@ def inspect_device(*, adb: str = "adb", serial: str | None = None,
         "officialInstalledVersionCode": official,
         "isolatedCanaryDetected": canary is not None,
         "canaryInstalledVersionCode": canary,
+        "p5QaInstalledVersionCode": qa,
         "apkCountsByPackage": path_checks if check_paths else None,
         "apkPathsIncluded": False,
         "apksignerFound": _apksigner_available() if check_paths else None,

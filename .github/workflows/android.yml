@@ -48,10 +48,10 @@ jobs:
           gradle-version: "9.3.1"
 
       - name: Build debug APK
-        run: gradle :app:assembleDebug --stacktrace --no-daemon
+        run: gradle :app:assembleDebug :app:assembleP5qa --stacktrace --no-daemon
 
       - name: Android lint
-        run: gradle :app:lintDebug --stacktrace --no-daemon
+        run: gradle :app:lintDebug :app:lintP5qa --stacktrace --no-daemon
 
       - name: Verify APK
         shell: bash
@@ -65,6 +65,28 @@ jobs:
           "$BT/apksigner" verify --verbose --print-certs "$APK"
           "$BT/aapt2" dump badging "$APK" | grep -E "package:|sdkVersion:|targetSdkVersion:|application-label:"
 
+      - name: Verify isolated P5 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/p5qa/app-p5qa.apk"
+          BT="$ANDROID_HOME/build-tools/37.0.0"
+          sha256sum "$APK"
+          unzip -t "$APK" >/dev/null
+          "$BT/zipalign" -c -P 16 4 "$APK"
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          "$BT/aapt2" dump badging "$APK" > "$RUNNER_TEMP/p5-metadata.txt"
+          grep -F "package: name='com.studyone.app.p5qa' " "$RUNNER_TEMP/p5-metadata.txt"
+          grep -F "application-label:'StudyOne P5 테스트'" "$RUNNER_TEMP/p5-metadata.txt"
+
+      - name: Upload isolated P5 test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudyOne-P5-QA
+          path: app/build/outputs/apk/p5qa/app-p5qa.apk
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
@@ -73,7 +95,15 @@ jobs:
           if-no-files-found: error
 
   smoke:
-    name: emulator-smoke
+    name: emulator-smoke (${{ matrix.appId }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - appId: com.studyone.app.canary7
+            artifact: StudyOne-v2-debug-apk
+          - appId: com.studyone.app.p5qa
+            artifact: StudyOne-P5-QA
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -84,7 +114,7 @@ jobs:
       - name: Download built APK
         uses: actions/download-artifact@v5
         with:
-          name: StudyOne-v2-debug-apk
+          name: ${{ matrix.artifact }}
           path: apk
 
       - name: Set up .NET 8 portable StudyOne Windows transport
@@ -107,4 +137,4 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: STUDYONE_TEST_PACKAGE=com.studyone.app.canary7 bash scripts/emulator-smoke.sh
+          script: STUDYONE_TEST_PACKAGE=${{ matrix.appId }} bash scripts/emulator-smoke.sh apk/*.apk

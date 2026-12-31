@@ -37,7 +37,7 @@ class AndroidDeviceP5Tests(unittest.TestCase):
             if argv[3:5] == ["pm", "path"]:
                 self.assertTrue(check_paths)
                 self.assertEqual(argv[5:7], ["--user", "0"])
-                self.assertIn(argv[7], ("com.studyone.app", "com.studyone.app.canary7"))
+                self.assertIn(argv[7], ("com.studyone.app", "com.studyone.app.canary7", "com.studyone.app.p5qa"))
                 return f"package:/data/app/~~abc==/{argv[7]}-opaque==/base.apk"
             if changed and seen.count(argv) > 1:
                 return ""
@@ -85,6 +85,23 @@ class AndroidDeviceP5Tests(unittest.TestCase):
         self.assertNotIn("opaque", str(report))
         self.assertNotIn(self.serial, str(report))
         tools.assert_called_once_with()
+
+    @patch("scripts.p5_android_device_preflight._apksigner_available", return_value=False)
+    def test_p5_qa_is_a_separate_application(self, tools):
+        self.packages = "package:com.studyone.app.p5qa versionCode:30107\n"
+        qa = self.check(check_paths=True)
+        self.assertEqual(qa["packageState"], "P5_QA_ONLY")
+        self.assertEqual(qa["p5QaInstalledVersionCode"], 30107)
+        self.assertIsNone(qa["officialInstalledVersionCode"])
+        self.assertFalse(qa["isolatedCanaryDetected"])
+        self.assertEqual(qa["apkCountsByPackage"], {"com.studyone.app.p5qa": 1})
+        self.packages += "package:com.studyone.app versionCode:30106\n"
+        self.assertEqual(self.check()["packageState"], "PRODUCTION_AND_P5_QA_PRESENT")
+        self.packages += "package:com.studyone.app.canary7 versionCode:30107\n"
+        all_apps = self.check(check_paths=True)
+        self.assertEqual(all_apps["packageState"], "PRODUCTION_CANARY_AND_P5_QA_PRESENT")
+        self.assertEqual(len(all_apps["apkCountsByPackage"]), 3)
+        self.assertNotIn("opaque", str(all_apps))
 
     def test_owner_package_path_accepts_splits_and_rejects_bad_metadata(self):
         package = "com.studyone.app"
