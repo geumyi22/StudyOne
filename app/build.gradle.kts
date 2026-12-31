@@ -37,6 +37,15 @@ android {
             applicationIdSuffix = ".canary7"
             versionNameSuffix = "-debug"
         }
+        // Separate owner QA app. Do not overwrite an older debug installation
+        // when the ephemeral CI signing certificate changes.
+        create("p5qa") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".p5qa"
+            versionNameSuffix = "-p5qa"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("debug")
+        }
         release {
             isMinifyEnabled = false
             if (!studyOneKeyFile.isNullOrBlank()) {

@@ -508,7 +508,7 @@ public partial class MainWindow : Window
 
     private void ClearProgress_Click(object sender, RoutedEventArgs e) => ClearProgressForm();
 
-    private static string? ChooseSave(string suggested)
+    private string? ChooseSave(string suggested)
     {
         var picker = new SaveFileDialog
         {
@@ -516,7 +516,17 @@ public partial class MainWindow : Window
             FileName = suggested, Filter = "JSON 파일 (*.json)|*.json",
             DefaultExt = ".json", AddExtension = true
         };
-        return picker.ShowDialog() == true ? picker.FileName : null;
+        if (picker.ShowDialog() != true) return null;
+        try
+        {
+            string path = picker.FileName;
+            string localRoot = Path.GetFullPath(StudyData.DataDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (Path.GetFullPath(path).StartsWith(localRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("StudyOne 내부 파일을 덮어쓸 수 없습니다. 앱 폴더 밖에 저장하세요.");
+            return path;
+        }
+        catch (Exception error) { ShowError(error.Message); return null; }
     }
 
     private static string? ChooseOpen()
@@ -541,13 +551,7 @@ public partial class MainWindow : Window
         if (path is null) return;
         try
         {
-            string localRoot = Path.GetFullPath(StudyData.DataDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (Path.GetFullPath(path).StartsWith(localRoot, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("StudyOne 내부 데이터 경로에는 외부 통합 백업을 저장할 수 없습니다.");
-            string serialized = StudyPortableBundle.Encode(
-                StudyPortableBundle.Capture(StudyData.DataDirectory));
-            StudyData.SaveAtomic(path, System.Text.Encoding.UTF8.GetBytes(serialized));
+            StudyData.SaveBundle(path, StudyPortableBundle.Capture(StudyData.DataDirectory));
             HeaderStatus.Text = "4종 통합 백업 저장 완료 · 비밀키는 포함되지 않음";
         }
         catch (Exception error) { ShowError(error.Message); }
@@ -565,7 +569,7 @@ public partial class MainWindow : Window
         try
         {
             var info = new FileInfo(path);
-            if (info.Length > 8_200_000)
+            if (info.Length > StudyPortableBundle.Limit)
                 throw new InvalidDataException("4종 통합 백업은 최대 8.2MB입니다.");
             string source = File.ReadAllText(path, System.Text.Encoding.UTF8);
             var incoming = StudyPortableBundle.Parse(source);
@@ -633,7 +637,7 @@ public partial class MainWindow : Window
         try
         {
             var bytes = StudyData.SerializeAndValidateTasks(CloneTasks());
-            File.WriteAllBytes(path, bytes);
+            StudyData.SaveAtomic(path, bytes);
             MessageBox.Show(this, "일정 백업 파일을 저장했습니다.");
         }
         catch (Exception error) { ShowError(error.Message); }
@@ -646,13 +650,15 @@ public partial class MainWindow : Window
         try
         {
             TaskBackup imported = StudyData.ParseTasks(StudyData.ReadLimited(path));
+            byte[]? original = File.Exists(StudyData.TasksPath)
+                ? StudyData.ReadLimited(StudyData.TasksPath) : null;
             if (!ConfirmReplace("일정", imported.Tasks.Count)) return;
-            StudyData.SaveTasks(imported);
+            string recovery = StudyData.SaveTasksWithRecovery(imported, original);
             taskBackup = imported;
             tasksLocked = false;
             RefreshTasks();
             ClearTaskForm();
-            HeaderStatus.Text = "로컬 저장 · 자동 기기 동기화 없음";
+            HeaderStatus.Text = "일정 JSON 복원 완료 · 기존 원본: " + recovery;
         }
         catch (Exception error) { ShowError(error.Message); }
     }
@@ -699,7 +705,7 @@ public partial class MainWindow : Window
         if (path == null) return;
         try
         {
-            File.WriteAllBytes(path, StudyTaskDetailsData.Serialize(detailBackup));
+            StudyData.SaveAtomic(path, StudyTaskDetailsData.Serialize(detailBackup));
             HeaderStatus.Text = "학습 상세 JSON 백업을 저장했습니다.";
         }
         catch (Exception error) { ShowError(error.Message); }
@@ -827,7 +833,7 @@ public partial class MainWindow : Window
         string? file = ChooseSave("StudyOne-wrong-answers.json");
         if (file is null) return;
         try {
-            File.WriteAllBytes(file, StudyWrongAnswersData.Serialize(wrongBackup));
+            StudyData.SaveAtomic(file, StudyWrongAnswersData.Serialize(wrongBackup));
             HeaderStatus.Text = "오답 JSON 백업을 저장했습니다.";
         } catch(Exception error) { ShowError(error.Message); }
     }
@@ -860,7 +866,7 @@ public partial class MainWindow : Window
         try
         {
             var bytes = StudyData.SerializeAndValidateProgress(progressBackup);
-            File.WriteAllBytes(path, bytes);
+            StudyData.SaveAtomic(path, bytes);
             MessageBox.Show(this, "진도 백업 파일을 저장했습니다.");
         }
         catch (Exception error) { ShowError(error.Message); }

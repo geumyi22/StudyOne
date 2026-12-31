@@ -76,18 +76,61 @@ class AndroidV4P5PreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(PreflightError, "V4_VERSION_PAIR"):
             self.inspect(badging=self.badging.replace("40001", "40002"))
 
+    def test_current_build_tools_certificate_output_still_pins_single_signer(self):
+        for label in ("V2 Signer:", "V3 Signer:"):
+            value = self.signature.replace("Signer #1", label)
+            with self.subTest(label=label):
+                self.assertEqual(self.inspect(signature=value)["trustedCertificateSha256"],
+                                 OFFICIAL_CERT_SHA256)
+                with self.assertRaisesRegex(PreflightError, "OFFICIAL_SIGNER"):
+                    self.inspect(signature=value.replace(OFFICIAL_CERT_SHA256, "0" * 64))
+
+    def test_mixed_or_unverified_sdk_output_fails_closed(self):
+        v3 = self.signature.replace("Signer #1", "V3 Signer:")
+        for value in (v3.replace("Scheme v3): true", "Scheme v3): false"),
+                      self.signature + "V2 Signer: certificate SHA-256 digest: " + "0" * 64,
+                      self.signature + "Verified using v2 scheme: false\n",
+                      self.signature.replace("Signer #1", "Signer #2"),
+                      self.signature.replace("certificate SHA-256", "public key SHA-256")):
+            with self.subTest(value=value), self.assertRaises(PreflightError):
+                self.inspect(signature=value)
+
     def test_upgrade_code_must_increase_and_checksum_must_match(self):
         with self.assertRaisesRegex(PreflightError, "UPGRADE_VERSION"):
             self.inspect(installed_version_code=40001)
         with self.assertRaisesRegex(PreflightError, "APK_CHECKSUM"):
             self.inspect(expected_sha256="0" * 64)
 
-    def test_corrupt_archive_and_symlink_rejected_before_sdk_commands(self):
+    def test_changed_file_rejected_even_if_size_is_identical(self):
+        def changed(command):
+            if command[0] == "aapt2":
+                return self.badging
+            data = self.apk.read_bytes()
+            self.apk.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            return self.signature
+
+        with patch("scripts.p5_android_apk_preflight._output", side_effect=changed):
+            with self.assertRaisesRegex(PreflightError, "APK_CHANGED_DURING_INSPECTION"):
+                inspect_apk(self.apk)
+
+    def test_corrupt_archive_rejected_before_sdk_commands(self):
         self.apk.write_bytes(b"not a zip")
         with self.assertRaisesRegex(PreflightError, "APK_ARCHIVE"):
             self.inspect()
+
+    def test_link_check_rejects_even_readable_target(self):
+        with patch.object(Path, "is_symlink", return_value=True):
+            with self.assertRaisesRegex(PreflightError, "SYMLINK"):
+                self.inspect()
+
+    def test_real_symlink_rejected_before_sdk_commands(self):
         self.apk.unlink()
-        self.apk.symlink_to("outside.apk")
+        try:
+            self.apk.symlink_to("outside.apk")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("This Windows account cannot create symbolic links")
+            raise
         with self.assertRaisesRegex(PreflightError, "SYMLINK"):
             self.inspect()
 

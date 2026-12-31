@@ -30,13 +30,16 @@ public final class StudyFourStoreRollback {
                 try { restore[i].run(); }
                 catch (Exception rollbackError) {
                     problems++;
-                    originalFailure.addSuppressed(rollbackError);
+                    // Self-suppression throws and would skip all remaining stores.
+                    if (rollbackError != originalFailure)
+                        originalFailure.addSuppressed(rollbackError);
                 }
             }
             try { verifyRestored.run(); }
             catch (Exception verificationError) {
                 problems++;
-                originalFailure.addSuppressed(verificationError);
+                if (verificationError != originalFailure)
+                    originalFailure.addSuppressed(verificationError);
             }
             if (problems != 0)
                 throw new IllegalStateException(

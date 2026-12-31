@@ -6,7 +6,7 @@ from unittest.mock import patch
 import unittest
 
 from scripts.p5_android_device_preflight import (
-    DevicePreflightError, _adb, _installed_packages, _select_serial, inspect_device,
+    DevicePreflightError, _adb, _check_package_path, _installed_packages, _select_serial, inspect_device,
 )
 
 
@@ -23,7 +23,7 @@ class AndroidDeviceP5Tests(unittest.TestCase):
         }
         self.packages = "package:com.studyone.app versionCode:30001\n"
 
-    def check(self, *, serial=None):
+    def check(self, *, serial=None, check_paths=False, changed=False):
         seen = []
 
         def mock_adb(argv, executable):
@@ -34,12 +34,19 @@ class AndroidDeviceP5Tests(unittest.TestCase):
             self.assertEqual(argv[:4], ["-s", self.serial, "shell", argv[3]])
             if argv[3] == "getprop":
                 return self.properties[argv[4]]
+            if argv[3:5] == ["pm", "path"]:
+                self.assertTrue(check_paths)
+                self.assertEqual(argv[5:7], ["--user", "0"])
+                self.assertIn(argv[7], ("com.studyone.app", "com.studyone.app.canary7", "com.studyone.app.p5qa"))
+                return f"package:/data/app/~~abc==/{argv[7]}-opaque==/base.apk"
+            if changed and seen.count(argv) > 1:
+                return ""
             self.assertEqual(argv[3:], ["pm", "list", "packages", "--user", "0",
                                         "--show-versioncode", "com.studyone.app"])
             return self.packages
 
         with patch("scripts.p5_android_device_preflight._adb", side_effect=mock_adb):
-            result = inspect_device(serial=serial)
+            result = inspect_device(serial=serial, check_paths=check_paths)
         self.assertTrue(all("install" not in " ".join(x) for x in seen))
         self.assertFalse(any("pull" in x or "push" in x for x in seen))
         return result
@@ -65,6 +72,51 @@ class AndroidDeviceP5Tests(unittest.TestCase):
         report = self.check()
         self.assertEqual(report["packageState"], "PRODUCTION_AND_CANARY_PRESENT")
         self.assertTrue(report["isolatedCanaryDetected"])
+
+    @patch("scripts.p5_android_device_preflight._apksigner_available", return_value=False)
+    def test_b5_reports_only_redacted_owner_metadata(self, tools):
+        self.packages += "package:com.studyone.app.canary7 versionCode:30107\n"
+        report = self.check(check_paths=True)
+        self.assertEqual(report["canaryInstalledVersionCode"], 30107)
+        self.assertEqual(report["apkCountsByPackage"],
+                         {"com.studyone.app": 1, "com.studyone.app.canary7": 1})
+        self.assertFalse(report["apksignerFound"])
+        self.assertFalse(report["installedSignerVerified"])
+        self.assertNotIn("opaque", str(report))
+        self.assertNotIn(self.serial, str(report))
+        tools.assert_called_once_with()
+
+    @patch("scripts.p5_android_device_preflight._apksigner_available", return_value=False)
+    def test_p5_qa_is_a_separate_application(self, tools):
+        self.packages = "package:com.studyone.app.p5qa versionCode:30107\n"
+        qa = self.check(check_paths=True)
+        self.assertEqual(qa["packageState"], "P5_QA_ONLY")
+        self.assertEqual(qa["p5QaInstalledVersionCode"], 30107)
+        self.assertIsNone(qa["officialInstalledVersionCode"])
+        self.assertFalse(qa["isolatedCanaryDetected"])
+        self.assertEqual(qa["apkCountsByPackage"], {"com.studyone.app.p5qa": 1})
+        self.packages += "package:com.studyone.app versionCode:30106\n"
+        self.assertEqual(self.check()["packageState"], "PRODUCTION_AND_P5_QA_PRESENT")
+        self.packages += "package:com.studyone.app.canary7 versionCode:30107\n"
+        all_apps = self.check(check_paths=True)
+        self.assertEqual(all_apps["packageState"], "PRODUCTION_CANARY_AND_P5_QA_PRESENT")
+        self.assertEqual(len(all_apps["apkCountsByPackage"]), 3)
+        self.assertNotIn("opaque", str(all_apps))
+
+    def test_owner_package_path_accepts_splits_and_rejects_bad_metadata(self):
+        package = "com.studyone.app"
+        base = "package:/data/app/com.studyone.app-AbC_a-123==/base.apk"
+        split = base.replace("base.apk", "split_config.arm64_v8a.apk")
+        self.assertEqual(_check_package_path(base + "\n" + split, package), 2)
+        for sample in ("", split, base + "\n" + base, base.replace("app-", "app.canary7-"),
+                       base.replace("/base", "/../base"), base + "\nPermission denied",
+                       base + "\n" + split.replace("123", "456")):
+            with self.subTest(sample=sample), self.assertRaises(DevicePreflightError):
+                _check_package_path(sample, package)
+
+    def test_package_change_during_inventory_stops_inspection(self):
+        with self.assertRaisesRegex(DevicePreflightError, "INVENTORY_CHANGED"):
+            self.check(check_paths=True, changed=True)
 
     def test_missing_package_is_not_an_upgrade_pass(self):
         self.packages = ""

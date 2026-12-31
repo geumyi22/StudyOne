@@ -14,7 +14,7 @@ namespace StudyOne.Desktop;
 public static class StudyPortableBundle
 {
     public const string Format = "studyone-transfer-bundle";
-    private const int Limit = 8_200_000;
+    internal const int Limit = 8_200_000;
     private static readonly string[] Keys = { "tasks", "progress", "details", "wrongAnswers" };
     private static readonly string[] Filenames = {
         "tasks.json", "progress.json", "task-details.json", "wrong-answers.json"
@@ -174,8 +174,11 @@ public static class StudyPortableBundle
 
         string manifest = Path.Combine(folder, "manifest.json");
         if (!File.Exists(manifest)) throw new InvalidDataException("복구 목록이 없습니다.");
-        var index = JsonSerializer.Deserialize<Dictionary<string, string?>>(
-            StudyData.ReadLimited(manifest))
+        using var document = JsonDocument.Parse(StudyData.ReadLimited(manifest));
+        if (document.RootElement.ValueKind != JsonValueKind.Object ||
+            document.RootElement.EnumerateObject().Count() != Keys.Length)
+            throw new InvalidDataException("복구 목록의 항목 수가 올바르지 않습니다.");
+        var index = document.RootElement.Deserialize<Dictionary<string, string?>>()
             ?? throw new InvalidDataException("복구 목록이 손상됐습니다.");
         if (index.Count != 4 || index.Keys.Any(key => !Keys.Contains(key)))
             throw new InvalidDataException("복구 대상이 잘못됐습니다.");
@@ -198,13 +201,16 @@ public static class StudyPortableBundle
                     throw new InvalidDataException("원본 복구 파일의 무결성이 일치하지 않습니다.");
             }
         }
-        Validate(new Snapshot(originals[0], originals[1], originals[2], originals[3]));
+        var expected = new Snapshot(originals[0], originals[1], originals[2], originals[3]);
+        Validate(expected);
         for (int i = 0; i < 4; i++)
         {
             string live = Path.Combine(directory, Filenames[i]);
             if (originals[i] is null) { if (File.Exists(live)) File.Delete(live); }
             else StudyData.SaveAtomic(live, originals[i]!);
         }
+        if (!Capture(directory).Same(expected))
+            throw new IOException("복구 결과가 원본과 일치하지 않습니다. 복구 기록을 보존합니다.");
         File.Delete(Path.Combine(folder, ".pending"));
     }
 
@@ -232,6 +238,8 @@ public static class StudyPortableBundle
                 StudyData.SaveAtomic(Path.Combine(directory, Filenames[i]), values[i]);
                 testFault?.Invoke(i); // only synthetic test injection; never supplied by UI
             }
+            if (!Capture(directory).Same(verified.Original))
+                throw new IOException("4종 기록 저장 결과가 가져오기 파일과 일치하지 않습니다.");
             File.Delete(Path.Combine(folder, ".pending"));
         }
         catch (Exception error)

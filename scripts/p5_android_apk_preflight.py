@@ -63,14 +63,23 @@ def _signer_digest(text: str) -> str:
         raise PreflightError("SINGLE_SIGNER_REQUIRED")
     schemes = re.findall(r"(?m)^Verified using v([23]) scheme[^:]*:\s*(true|false)\s*$",
                          text, flags=re.IGNORECASE)
-    if not any(version == "2" and verified.lower() == "true"
-               for version, verified in schemes):
+    if [value.lower() for version, value in schemes if version == "2"] != ["true"]:
         raise PreflightError("APK_V2_SIGNATURE_REQUIRED")
-    digests = re.findall(r"(?m)^Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$",
-                         text)
-    if len(digests) != 1 or digests[0].lower() != OFFICIAL_CERT_SHA256:
+    # Build Tools 37 prints "V2 Signer: certificate ..." instead of
+    # "Signer #1 certificate ...". Reject mixed, unknown or ambiguous records.
+    records = [line.strip() for line in text.splitlines()
+               if "certificate SHA-256 digest:" in line]
+    if len(records) != 1:
         raise PreflightError("OFFICIAL_SIGNER_MISMATCH")
-    return digests[0].lower()
+    match = re.fullmatch(r"(?:Signer #1|V[23] Signer:) certificate SHA-256 digest:"
+                         r"[ \t]*([0-9a-fA-F]{64})", records[0])
+    if not match or match[1].lower() != OFFICIAL_CERT_SHA256:
+        raise PreflightError("OFFICIAL_SIGNER_MISMATCH")
+    if records[0].startswith("V3 Signer:") and [
+        value.lower() for version, value in schemes if version == "3"
+    ] != ["true"]:
+        raise PreflightError("APK_V3_SIGNER_NOT_VERIFIED")
+    return match[1].lower()
 
 
 def inspect_apk(apk: Path, *, installed_version_code: int | None = None,
@@ -114,6 +123,16 @@ def inspect_apk(apk: Path, *, installed_version_code: int | None = None,
 
     signer = _signer_digest(_output(
         [apksigner, "verify", "--verbose", "--print-certs", str(apk)]))
+    # Do not combine a checksum with metadata from a file replaced while the
+    # external SDK tools were running. This is a preflight, not an install.
+    try:
+        if apk.is_symlink() or not apk.is_file() or apk.stat().st_size != size:
+            raise PreflightError("APK_CHANGED_DURING_INSPECTION")
+        with apk.open("rb") as reader:
+            if hashlib.file_digest(reader, "sha256").hexdigest() != digest:
+                raise PreflightError("APK_CHANGED_DURING_INSPECTION")
+    except OSError as exc:
+        raise PreflightError("APK_CHANGED_DURING_INSPECTION") from exc
     return {
         "status": "CANDIDATE_METADATA_VERIFIED_ONLY",
         "apkSha256": digest,
